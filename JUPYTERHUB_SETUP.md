@@ -308,6 +308,16 @@ The zero-shot run `sagalee-large-v3-zero-shot-rhf62zn6` completed with predictio
 
 The pilot scored 81.08 percentage points higher, with 22,015 more insertions. This compares the complete pipelines, which differ in the audio frontend, training, and decoding. The scores alone cannot identify which difference caused the repetitions. The published 10.82% is a test score, and the official test split remains unused here.
 
+### Diagnose the pilot's repeated output
+
+Use the same `.venv310` environment and SoX library path as the pilot. Run this on one GPU:
+
+```bash
+python scripts/diagnose_pilot.py
+```
+
+The script reuses the final pilot checkpoint and decodes the same 32 dev clips with attention beam search and CTC greedy search. It reports sample WER, empty predictions, and clips with a word repeated at least five times in a row. The printed `summary.txt` path is under `runs/sagalee-large-v3-pilot/diagnostic-*`. The same directory contains `examples.tsv` with each reference and both predictions. This is a diagnostic sample, so compare the two modes on this sample. Keep the earlier full-dev WER as the pilot's reported score.
+
 ### Run the baseline
 
 Run the full 15-epoch baseline once you have a long enough GPU allocation. The launcher saves model weights after each completed epoch. An interrupted run cannot resume with the same optimizer state.
