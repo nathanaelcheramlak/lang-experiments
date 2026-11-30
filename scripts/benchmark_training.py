@@ -111,8 +111,9 @@ def launch():
     if args.gpus == 2:
         del deepspeed["zero_optimization"]["offload_optimizer"]
         del deepspeed["optimizer"]
-        # Use PyTorch's built-in fused Adam to avoid a new CUDA extension build.
-        config["optim_conf"]["fused"] = True
+        # WeNet constructs Adam on CPU parameters before ZeRO moves its shards.
+        # Standard Adam supports that initialization; avoid foreach temporaries.
+        config["optim_conf"]["foreach"] = False
 
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
