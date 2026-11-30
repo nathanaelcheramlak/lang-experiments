@@ -9,7 +9,12 @@ raw="$root/data/raw/sagalee/openslr-157"
 data="$root/data/prepared/sagalee/openslr-157-v1"
 checkpoint="$root/models/openai-whisper/large-v3.pt"
 ds_config="$root/configs/deepspeed-3090.json"
-run_id=${RUN_ID:-sagalee-large-v3}
+case ${1:-} in
+  prepare|smoke|train|evaluate) default_run_id=sagalee-large-v3 ;;
+  pilot|pilot-evaluate) default_run_id=sagalee-large-v3-pilot ;;
+  *) printf 'Usage: bash baseline.sh prepare [split-root] | {smoke|train|evaluate|pilot|pilot-evaluate}\n' >&2; exit 2 ;;
+esac
+run_id=${RUN_ID:-$default_run_id}
 if [[ ! "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
   printf 'Invalid RUN_ID: %s\n' "$run_id" >&2
   exit 2
@@ -18,13 +23,10 @@ run="$root/runs/$run_id"
 initial="$run/init/wenet_whisper.remove-subsample.init-ctc.pt"
 model="$run/model"
 epochs=15
+gpu_count=1
+batch_size=2
 train_list="$data/train/data.list"
 dev_list="$data/dev/data.list"
-
-case ${1:-} in
-  prepare|smoke|train|evaluate) ;;
-  *) printf 'Usage: bash baseline.sh prepare [split-root] | {smoke|train|evaluate}\n' >&2; exit 2 ;;
-esac
 
 export PYTHONPATH="$wenet${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -36,13 +38,28 @@ case $1 in
       cp "$raw/archive.sha256" "$data/source-archive.sha256"
     fi
     ;;
-  smoke|train)
-    test -s "$train_list" && test -s "$dev_list" && test -s "$data/test/data.list" && \
-      test -s "$checkpoint" || {
-      printf 'Run fetch and prepare first (see README.md).\n' >&2
-      exit 1
-    }
-    python -c 'import torch; raise SystemExit(0 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "A BF16-capable CUDA GPU is required")'
+  smoke|train|pilot)
+    if [[ $1 == pilot ]]; then
+      initial="$root/runs/sagalee-large-v3/init/wenet_whisper.remove-subsample.init-ctc.pt"
+      ds_config="$root/configs/deepspeed-3090-2gpu.json"
+      gpu_count=2
+      batch_size=1
+      epochs=2
+      required_files=("$initial" "$data/dev/text")
+    else
+      required_files=("$checkpoint" "$data/test/data.list")
+    fi
+    for required_file in "$train_list" "$dev_list" "${required_files[@]}"; do
+      if [[ ! -s "$required_file" ]]; then
+        printf 'Missing input: %s\n' "$required_file" >&2
+        exit 1
+      fi
+    done
+    if [[ $1 == pilot ]]; then
+      python -c 'import torch; raise SystemExit(0 if torch.cuda.device_count() >= 2 and all(torch.cuda.get_device_capability(i)[0] >= 8 for i in range(2)) else "Two BF16-capable CUDA GPUs are required")'
+    else
+      python -c 'import torch; raise SystemExit(0 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "A BF16-capable CUDA GPU is required")'
+    fi
     if [[ $1 == smoke ]]; then
       run="$run/smoke"
       model="$run/model"
@@ -57,6 +74,22 @@ case $1 in
       printf 'Refusing to overwrite an existing training run: %s\n' "$model" >&2
       exit 1
     fi
+    if [[ $1 == pilot ]]; then
+      mkdir -p "$run"
+      python - "$data" "$run" <<'PY'
+from pathlib import Path
+import random
+import sys
+
+data, run = map(Path, sys.argv[1:])
+for split, count in (("train", 2000), ("dev", 128)):
+    lines = (data / split / "data.list").read_text(encoding="utf-8").splitlines()
+    sample = random.Random(777).sample(lines, count)
+    (run / f"{split}.list").write_text("\n".join(sample) + "\n", encoding="utf-8")
+PY
+      train_list="$run/train.list"
+      dev_list="$run/dev.list"
+    fi
     if [[ ! -s "$initial" ]]; then
       init_dir=$(dirname "$initial")
       mkdir -p "$init_dir"
@@ -69,21 +102,28 @@ case $1 in
     fi
 
     # The pinned loader requires input_dim for Whisper but the sample YAML omits it.
-    python - "$recipe/conf/finetune_whisper_largev3_conv2d4.yaml" "$run/config.yaml" "$epochs" <<'PY'
+    python - "$recipe/conf/finetune_whisper_largev3_conv2d4.yaml" "$run/config.yaml" "$epochs" "$batch_size" "$1" <<'PY'
 import sys
 import yaml
 
-source, target, epochs = sys.argv[1:]
+source, target, epochs, batch_size, mode = sys.argv[1:]
 with open(source, encoding="utf-8") as stream:
     config = yaml.safe_load(stream)
 config["input_dim"] = config["dataset_conf"]["log_mel_spectrogram_conf"]["num_mel_bins"]
 config["max_epoch"] = int(epochs)
-config["dataset_conf"]["batch_conf"].update(batch_type="static", batch_size=2)
+config["dataset_conf"]["batch_conf"].update(batch_type="static", batch_size=int(batch_size))
+if mode == "pilot":
+    config["scheduler_conf"]["warmup_steps"] = 200
 with open(target, "w", encoding="utf-8") as stream:
     yaml.safe_dump(config, stream, sort_keys=False)
 PY
     cp "$ds_config" "$run/deepspeed.json"
-    sha256sum "$train_list" "$dev_list" "$data/test/data.list" "$data/test/text" > "$run/manifests.sha256"
+    score_split=test
+    if [[ $1 == pilot ]]; then
+      score_split=dev
+      git -C "$wenet" diff HEAD -- wenet/utils/train_utils.py > "$run/wenet-checkpoint-export.patch"
+    fi
+    sha256sum "$train_list" "$dev_list" "$data/$score_split/data.list" "$data/$score_split/text" > "$run/manifests.sha256"
     if [[ -f "$data/source-archive.sha256" ]]; then
       cp "$data/source-archive.sha256" "$run/source-archive.sha256"
     fi
@@ -91,7 +131,7 @@ PY
     python -m pip freeze > "$run/packages.txt"
     mkdir -p "$model"
     cd "$recipe"
-    torchrun --standalone --nproc_per_node=1 "$wenet/wenet/bin/train.py" \
+    torchrun --standalone --nproc_per_node="$gpu_count" "$wenet/wenet/bin/train.py" \
       --train_engine deepspeed --deepspeed_config "$run/deepspeed.json" \
       --deepspeed.save_states model_only --ddp.dist_backend nccl \
       --config "$run/config.yaml" \
@@ -99,8 +139,17 @@ PY
       --checkpoint "$initial" --model_dir "$model" --tensorboard_dir "$run/tensorboard" \
       --num_workers 2 --prefetch 2 --pin_memory 2>&1 | tee "$run/train.log"
     ;;
-  evaluate)
-    for epoch in 12 13 14; do
+  evaluate|pilot-evaluate)
+    if [[ $1 == pilot-evaluate ]]; then
+      score_split=dev
+      score_epochs=(1)
+      score_checkpoint="$model/epoch_1.pt"
+    else
+      score_split=test
+      score_epochs=(12 13 14)
+      score_checkpoint="$run/avg-last3.pt"
+    fi
+    for epoch in "${score_epochs[@]}"; do
       test -s "$model/epoch_$epoch.pt" || {
         printf 'Missing epoch %s checkpoint in %s\n' "$epoch" "$model" >&2
         exit 1
@@ -108,17 +157,19 @@ PY
     done
     sha256sum --check "$run/manifests.sha256"
     cd "$recipe"
-    # This filter selects exactly the final three epochs, not the three best epochs.
-    python "$wenet/wenet/bin/average_model.py" --src_path "$model" --dst_model "$run/avg-last3.pt" \
-      --mode epoch --min_epoch 12 --max_epoch 14 --num 3 --val_best
+    if [[ $1 == evaluate ]]; then
+      # This filter selects exactly the final three epochs.
+      python "$wenet/wenet/bin/average_model.py" --src_path "$model" --dst_model "$score_checkpoint" \
+        --mode epoch --min_epoch 12 --max_epoch 14 --num 3 --val_best
+    fi
     python "$wenet/wenet/bin/recognize.py" --gpu 0 --modes attention \
-      --config "$model/train.yaml" --data_type raw --test_data "$data/test/data.list" \
-      --checkpoint "$run/avg-last3.pt" --beam_size 10 --batch_size 4 --result_dir "$run/test"
-    ref="$data/test/text"
-    hyp="$run/test/attention/text"
+      --config "$model/train.yaml" --data_type raw --test_data "$data/$score_split/data.list" \
+      --checkpoint "$score_checkpoint" --beam_size 10 --batch_size 4 --result_dir "$run/$score_split"
+    ref="$data/$score_split/text"
+    hyp="$run/$score_split/attention/text"
     # WeNet's scorer silently skips missing hypotheses; compare IDs before scoring.
     LC_ALL=C sort -u -c <(cut -f 1 "$ref" | LC_ALL=C sort)
     diff -u <(cut -f 1 "$ref" | LC_ALL=C sort) <(cut -d ' ' -f 1 "$hyp" | LC_ALL=C sort)
-    python "$wenet/tools/compute-wer.py" --char=0 --v=0 "$ref" "$hyp" | tee "$run/test.wer"
+    python "$wenet/tools/compute-wer.py" --char=0 --v=0 "$ref" "$hyp" | tee "$run/$score_split.wer"
     ;;
 esac

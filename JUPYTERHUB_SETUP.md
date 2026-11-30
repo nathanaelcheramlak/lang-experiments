@@ -4,7 +4,7 @@ Run these commands in a JupyterLab terminal on the server. Open **File → New �
 
 ## Where to pick up
 
-The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark passed at **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. See Step 8 for the measured configuration and what it can tell us about runtime.
+The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark passed at **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. Start with the shorter pilot in Step 8 for an earlier dev result.
 
 Steps 1–5 can run on the current GTX 1080 Ti allocation. Steps 6–8 use **one RTX 3090**. The training recipe requires BF16 and the launcher uses one GPU.
 
@@ -258,7 +258,7 @@ Longer clips in the full dataset can still use more GPU memory than the smoke ba
 
 ### Measure two-GPU throughput first
 
-Copy `scripts/benchmark_training.py` into the `scripts/` directory of the JupyterHub clone. In the terminal that passed the smoke test, run:
+In the terminal that passed the smoke test, run:
 
 ```bash
 python scripts/benchmark_training.py --gpus 2
@@ -267,6 +267,17 @@ python scripts/benchmark_training.py --gpus 2
 The benchmark reuses the converted weights and samples 512 clips from the training manifest with a fixed seed. It runs full-model BF16 training with ZeRO-2 and GPU-side Adam, one clip per GPU per update. It skips model checkpoint exports. Look for `BENCHMARK` lines with the training clip count, clips per second, and peak VRAM per GPU. Logs and settings are saved under `runs/speed-2gpu-*`. A one-GPU comparison on the same sample is available with `--gpus 1`, which uses the original CPU optimizer offload. The full training command below still uses one GPU.
 
 The successful two-GPU run processed all 512 sampled clips in 950.84 seconds, with 18.67 and 18.68 GiB peak allocated on the two cards and 21.83 GiB peak reserved on each. The standard Adam variant ran out of memory at its first update. Using the PyTorch fused Adam backend through DeepSpeed's optimizer configuration allowed DeepSpeed to place the weights on CUDA before constructing the optimizer and avoided the temporary allocation that failed. At the measured rate, one full training epoch would take about 26 hours before validation and checkpoint export. The benchmark established throughput for the sample and did not measure dev WER or a full-epoch memory peak.
+
+### Run the short Large-v3 pilot
+
+Pull the latest code and use the same terminal and environment settings as the successful benchmark. The pilot reuses the converted starting weights and trains all model parameters for two epochs on a fixed random sample of 2,000 training clips. It uses both 3090s, one clip per GPU per update, and 200 warmup steps. Validation during training uses 128 dev clips. Final evaluation decodes the full dev split from the second epoch checkpoint and checks that every expected utterance has a prediction. The pilot uses only the train and dev splits.
+
+```bash
+git pull --ff-only origin main
+bash baseline.sh pilot && bash baseline.sh pilot-evaluate
+```
+
+Budget roughly two hours for the training batches at the measured rate, plus validation, checkpoint export, and final decoding. Outputs are under `runs/sagalee-large-v3-pilot/`, and the score is in `dev.wer`. Report this as a pilot dev result. The paper's 10.82% result used the full training split and was scored on test. To give a repeat pilot its own directory, set the same `RUN_ID` for both commands.
 
 ### Run the baseline
 

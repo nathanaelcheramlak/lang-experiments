@@ -107,12 +107,8 @@ def launch():
     config["input_dim"] = config["dataset_conf"]["log_mel_spectrogram_conf"]["num_mel_bins"]
     config["max_epoch"] = 1
     config["dataset_conf"]["batch_conf"].update(batch_type="static", batch_size=2 // args.gpus)
-    deepspeed = json.loads((ROOT / "configs" / "deepspeed-3090.json").read_text())
-    if args.gpus == 2:
-        del deepspeed["zero_optimization"]["offload_optimizer"]
-        # DeepSpeed places the model on CUDA before constructing this optimizer.
-        # Fused Adam avoids the large per-shard temporary in ordinary Adam.
-        deepspeed["optimizer"]["params"].update(torch_adam=True, fused=True)
+    ds_name = {1: "deepspeed-3090.json", 2: "deepspeed-3090-2gpu.json"}[args.gpus]
+    deepspeed = json.loads((ROOT / "configs" / ds_name).read_text())
 
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
