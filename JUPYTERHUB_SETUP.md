@@ -281,6 +281,16 @@ Budget roughly two hours for the training batches at the measured rate, plus val
 
 The completed pilot scored **201.12% WER** on dev, with 26,090 substitutions, 1,739 deletions, and 28,222 insertions over 27,869 reference words. The pasted decoder log showed repeated `GARAA` on many clips. Inserted repetitions can push WER above 100%. The log establishes the repeated-output pattern, while its training or decoding cause remains unverified. The official test split was held back.
 
+### Measure zero-shot dev WER
+
+```bash
+python scripts/zero_shot_dev.py --gpus 2
+```
+
+Run this from the repo with `.venv310` active. It uses the original OpenAI `large-v3.pt` and decodes all 2,387 dev clips for comparison against the pilot. It divides the clips across two independent GPU processes. Use `--gpus 1` if only one 3090 is visible. The pinned OpenAI tokenizer has no dedicated Afaan Oromoo language token, so this run uses Whisper's automatic language detection and saves the detected-language counts. It uses beam size 10, temperature 0, and the same case-insensitive word scorer and dev references as the pilot. The OpenAI and WeNet decoders use different prompting and model frontends, so the scores compare the two pipelines as run.
+
+The script prints progress every 25 clips per GPU and prints the path to `dev.wer` after verifying complete coverage. Each attempt writes to its own `runs/sagalee-large-v3-zero-shot-*` directory with the score, hypotheses, and detected languages. It reads the dev split only.
+
 ### Run the baseline
 
 Run the full 15-epoch baseline once you have a long enough GPU allocation. The launcher saves model weights after each completed epoch. An interrupted run cannot resume with the same optimizer state.
