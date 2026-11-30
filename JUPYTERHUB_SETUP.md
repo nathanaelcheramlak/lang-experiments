@@ -291,6 +291,14 @@ Run this from the repo with `.venv310` active. It uses the original OpenAI `larg
 
 The script prints progress every 25 clips per GPU and prints the path to `dev.wer` after verifying complete coverage. Each attempt writes to its own `runs/sagalee-large-v3-zero-shot-*` directory with the score, hypotheses, and detected languages. It reads the dev split only.
 
+If decoding completed but `dev.wer` is missing, score the saved predictions without a GPU:
+
+```bash
+python scripts/zero_shot_dev.py --score-only runs/sagalee-large-v3-zero-shot-rhf62zn6
+```
+
+Replace the directory with the one for your run. This checks that the predictions cover the whole dev split. The scoring wrapper lets WeNet classify words containing unnamed Unicode characters as `Other` without changing the hypothesis text or the word edit counts.
+
 ### Run the baseline
 
 Run the full 15-epoch baseline once you have a long enough GPU allocation. The launcher saves model weights after each completed epoch. An interrupted run cannot resume with the same optimizer state.

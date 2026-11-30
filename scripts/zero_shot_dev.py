@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEV = ROOT / "data" / "prepared" / "sagalee" / "openslr-157-v1" / "dev"
 CHECKPOINT = ROOT / "models" / "openai-whisper" / "large-v3.pt"
 SCORER = ROOT / "upstream-sagalee" / "wenet" / "tools" / "compute-wer.py"
+SCORE_WRAPPER = ROOT / "scripts" / "score_wer.py"
 DECODE_OPTIONS = {
     "task": "transcribe",
     "language": None,
@@ -74,7 +75,7 @@ def score_dev(run, reference_ids, shards):
         json.dumps(languages, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     score = subprocess.check_output([
-        sys.executable, str(SCORER), "--char=0", "--v=0", str(DEV / "text"), str(hypotheses),
+        sys.executable, str(SCORE_WRAPPER), "--char=0", "--v=0", str(DEV / "text"), str(hypotheses),
     ], text=True)
     (run / "dev.wer").write_text(score, encoding="utf-8")
     print(score, end="")
@@ -84,13 +85,11 @@ def score_dev(run, reference_ids, shards):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--score-only", type=Path, metavar="RUN_DIR",
+                        help="Score previously saved prediction shards without CUDA")
     args = parser.parse_args()
 
-    import torch
-
-    if torch.cuda.device_count() < args.gpus:
-        parser.error(f"This run needs {args.gpus} visible CUDA GPU(s)")
-    for path in (CHECKPOINT, SCORER, DEV / "data.list", DEV / "text"):
+    for path in (SCORER, DEV / "data.list", DEV / "text"):
         if not path.is_file():
             parser.error(f"Missing input: {path}")
     with (DEV / "data.list").open(encoding="utf-8") as stream:
@@ -100,6 +99,20 @@ def main():
     manifest_ids = [record["key"] for record in records]
     if not records or sorted(manifest_ids) != sorted(set(reference_ids)) or len(reference_ids) != len(records):
         parser.error("The dev manifest and references must contain the same unique utterance IDs")
+
+    if args.score_only is not None:
+        shards = sorted(args.score_only.glob("predictions-gpu-*.jsonl"))
+        if not shards:
+            parser.error(f"No saved prediction shards in {args.score_only}")
+        score_dev(args.score_only, reference_ids, shards)
+        return
+
+    import torch
+
+    if not CHECKPOINT.is_file():
+        parser.error(f"Missing input: {CHECKPOINT}")
+    if torch.cuda.device_count() < args.gpus:
+        parser.error(f"This run needs {args.gpus} visible CUDA GPU(s)")
 
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)

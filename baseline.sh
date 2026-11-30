@@ -170,6 +170,6 @@ PY
     # WeNet's scorer silently skips missing hypotheses; compare IDs before scoring.
     LC_ALL=C sort -u -c <(cut -f 1 "$ref" | LC_ALL=C sort)
     diff -u <(cut -f 1 "$ref" | LC_ALL=C sort) <(cut -d ' ' -f 1 "$hyp" | LC_ALL=C sort)
-    python "$wenet/tools/compute-wer.py" --char=0 --v=0 "$ref" "$hyp" | tee "$run/$score_split.wer"
+    python "$root/scripts/score_wer.py" --char=0 --v=0 "$ref" "$hyp" | tee "$run/$score_split.wer"
     ;;
 esac
