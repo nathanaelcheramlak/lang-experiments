@@ -1,4 +1,4 @@
-"""Compare attention and CTC decoding on a fixed sample of Sagalee dev clips."""
+"""Compare attention and CTC decoding on fixed samples from the Sagalee pilot."""
 
 import argparse
 from itertools import groupby
@@ -36,6 +36,8 @@ def has_repetition(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pilot-dir", type=Path, default=ROOT / "runs" / "sagalee-large-v3-pilot")
+    parser.add_argument("--split", choices=("dev", "train"), default="dev",
+                        help="Sample the full dev split or the clips the pilot trained on")
     args = parser.parse_args()
     pilot = args.pilot_dir.resolve()
     model = pilot / "model"
@@ -45,19 +47,24 @@ def main():
             parser.error(f"Missing pilot input: {path}")
     subprocess.run(["sha256sum", "--check", str(pilot / "manifests.sha256")], check=True, cwd=ROOT)
 
-    lines = (DEV / "data.list").read_text(encoding="utf-8").splitlines()
+    source = pilot / "train.list" if args.split == "train" else DEV / "data.list"
+    lines = source.read_text(encoding="utf-8").splitlines()
     sample = random.Random(2026).sample(lines, SAMPLE_SIZE)
-    keys = [json.loads(line)["key"] for line in sample]
-    reference = read_transcripts(DEV / "text")
+    records = [json.loads(line) for line in sample]
+    keys = [record["key"] for record in records]
+    if args.split == "train":
+        reference = {record["key"]: record["txt"] for record in records}
+    else:
+        reference = read_transcripts(DEV / "text")
     if len(set(keys)) != SAMPLE_SIZE or not set(keys) <= reference.keys():
-        raise ValueError("The dev sample must contain unique IDs with matching references")
+        raise ValueError("The sample must contain unique IDs with matching references")
 
-    output = Path(mkdtemp(prefix="diagnostic-", dir=pilot))
-    manifest = output / "dev.list"
+    output = Path(mkdtemp(prefix=f"diagnostic-{args.split}-", dir=pilot))
+    manifest = output / f"{args.split}.list"
     manifest.write_text("\n".join(sample) + "\n", encoding="utf-8")
     reference_path = output / "reference.txt"
     reference_path.write_text("".join(f"{key}\t{reference[key]}\n" for key in keys), encoding="utf-8")
-    print(f"Decoding {SAMPLE_SIZE} dev clips with both modes. Outputs: {output}", flush=True)
+    print(f"Decoding {SAMPLE_SIZE} {args.split} clips with both modes. Outputs: {output}", flush=True)
 
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(WENET), env.get("PYTHONPATH"))))
@@ -70,12 +77,12 @@ def main():
     ], cwd=WENET / "examples" / "aishell" / "whisper", env=env, check=True)
 
     predictions = {}
-    summary = [f"Same checkpoint and {SAMPLE_SIZE} dev clips for both decoding modes."]
+    summary = [f"Same checkpoint and {SAMPLE_SIZE} {args.split} clips for both decoding modes."]
     for mode in MODE_NAMES:
         hypothesis_path = output / mode / "text"
         texts = read_transcripts(hypothesis_path)
         if texts.keys() != set(keys):
-            raise ValueError(f"Decoded utterance IDs for {mode} do not match the dev sample")
+            raise ValueError(f"Decoded utterance IDs for {mode} do not match the sample")
         predictions[mode] = texts
         score = subprocess.check_output([
             sys.executable, str(ROOT / "scripts" / "score_wer.py"), "--char=0", "--v=0",

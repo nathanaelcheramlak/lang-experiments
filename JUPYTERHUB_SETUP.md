@@ -318,6 +318,16 @@ python scripts/diagnose_pilot.py
 
 The script reuses the final pilot checkpoint and decodes the same 32 dev clips with attention beam search and CTC greedy search. It reports sample WER, empty predictions, and clips with a word repeated at least five times in a row. The printed `summary.txt` path is under `runs/sagalee-large-v3-pilot/diagnostic-*`. The same directory contains `examples.tsv` with each reference and both predictions. This is a diagnostic sample, so compare the two modes on this sample. Keep the earlier full-dev WER as the pilot's reported score.
 
+The dev diagnostic found repeated words on **31 of 32** attention outputs (237.50% sample WER). CTC was empty on **31 of 32** clips and emitted a `<|vi|>` language token on the remaining clip (100.00% sample WER). The lower CTC WER comes from deleting the transcript instead of generating long repetitions. Both modes failed to recover usable transcriptions from this checkpoint on the sample.
+
+Run the same check on 32 clips sampled from the pilot's saved training list to see whether the failure also appears on clips used for training:
+
+```bash
+python scripts/diagnose_pilot.py --split train
+```
+
+The output goes under `diagnostic-train-*`. The training-sample score is for troubleshooting and does not measure generalization.
+
 ### Run the baseline
 
 Run the full 15-epoch baseline once you have a long enough GPU allocation. The launcher saves model weights after each completed epoch. An interrupted run cannot resume with the same optimizer state.
