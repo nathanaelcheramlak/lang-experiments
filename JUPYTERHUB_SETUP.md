@@ -4,7 +4,7 @@ Run these commands in a JupyterLab terminal on the server. Open **File → New �
 
 ## Where to pick up
 
-The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark measured **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. The short pilot completed and scored **201.12% dev WER**. See Step 8 for the score and its interpretation.
+The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark measured **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. The original Whisper checkpoint scored **120.04% dev WER** and the short WeNet pilot scored **201.12% dev WER**. See Step 8 for the comparison.
 
 Steps 1–5 can run on the current GTX 1080 Ti allocation. Steps 6–8 use **one RTX 3090**. The training recipe requires BF16 and the launcher uses one GPU.
 
@@ -298,6 +298,15 @@ python scripts/zero_shot_dev.py --score-only runs/sagalee-large-v3-zero-shot-rhf
 ```
 
 Replace the directory with the one for your run. This checks that the predictions cover the whole dev split. The scoring wrapper lets WeNet classify words containing unnamed Unicode characters as `Other` without changing the hypothesis text or the word edit counts.
+
+The zero-shot run `sagalee-large-v3-zero-shot-rhf62zn6` completed with predictions for all 2,387 dev clips. Both runs used the same 27,869 reference words.
+
+| Run | Dev WER | Substitutions | Deletions | Insertions |
+| --- | ---: | ---: | ---: | ---: |
+| Original Whisper Large-v3, automatic language detection | 120.04% | 22,577 | 4,671 | 6,207 |
+| WeNet full fine-tuning pilot, attention decoding | 201.12% | 26,090 | 1,739 | 28,222 |
+
+The pilot scored 81.08 percentage points higher, with 22,015 more insertions. This compares the complete pipelines, which differ in the audio frontend, training, and decoding. The scores alone cannot identify which difference caused the repetitions. The published 10.82% is a test score, and the official test split remains unused here.
 
 ### Run the baseline
 
