@@ -1,0 +1,126 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\title{Fine-Tuning Whisper for Afaan Oromoo\\\large A guide to the Sagalee baseline}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{The question we are asking}
+
+How well can a pretrained Whisper Large-v3 model transcribe held-out Afaan Oromoo speech after fine-tuning on Sagalee alone? The Sagalee paper reports \textbf{10.82\% word error rate (WER)} for its fine-tuned Large-v3 model \cite{abu2025}. We are reconstructing that experiment with the paper and public WeNet code. Our goal is to measure our own WER and compare it with the published reference.
+
+A \textbf{baseline} is a fixed experiment that gives later experiments a point of comparison. Once we measure this baseline, we can try adding another corpus and keep the Sagalee evaluation fixed. That helps us tell whether the new training data improved performance on the same recordings.
+
+\paragraph{Current status.} The dataset and pretrained checkpoint are downloaded, and the manifests were prepared with the counts below. Training and scoring are pending. The next milestone is a smoke test on one RTX~3090.
+
+\section{What the model learns from}
+
+An \textbf{utterance} is one recorded speech clip. Each Sagalee clip is paired with a written transcript. The waveform is the input and the transcript is the target, which makes this \textbf{supervised learning}. A \textbf{manifest} lists the audio path, transcript, and clip ID for each example. Preparing a manifest organizes the data. The model starts learning when training begins.
+
+\begin{center}
+\begin{tabular}{lrl}
+\toprule
+Split & Utterances & Role \\
+\midrule
+Train & 50,008 & Updates model weights \\
+Dev & 2,387 & Checks progress during development \\
+Test & 1,178 & Measures the final model on held-out data \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Generalization} means performing well on examples the model did not train on. If training loss drops while dev loss rises persistently, the model may be \textbf{overfitting} to the training examples. The dev split gives us an early signal. Use it for decisions such as changing the learning rate or choosing a recipe. Keep the test split for scoring after those decisions are fixed. Repeated choices based on test scores can bias the final comparison.
+
+Sagalee is a corpus of read speech \cite{abu2025}. Its test score measures performance on this corpus. Performance on conversations, phone calls, or other recording conditions would require separate evaluation.
+
+\section{From audio to text}
+
+\begin{enumerate}
+  \item \textbf{Features.} WeNet turns the waveform into a log-Mel spectrogram. You can think of it as a grid showing how the strength of different frequency bands changes over time. The convolutional frontend combines nearby features and reduces the number of time steps.
+  \item \textbf{Encoder.} A Transformer reads those features and builds representations that incorporate context from the audio. Attention lets the model use information from other time positions when processing a frame.
+  \item \textbf{Decoder.} A second Transformer predicts the transcript one \textbf{token} at a time, using the encoded audio and the preceding text tokens. A token can be a whole word or part of a word. We train on tokens and report the final error rate on words.
+\end{enumerate}
+
+\textbf{Pretraining} gives us weights already learned from a large speech corpus. \textbf{Fine-tuning} adapts those weights to our specific dataset. Whisper's large-scale speech training gives the model a starting point for learning the recognition task \cite{radford2022}. Our experiment updates all model parameters. It starts with pretrained weights for most of the network, initializes a new convolutional frontend randomly, and initializes the CTC output projection from the decoder's token embeddings, the vectors the decoder uses to represent tokens. The Sagalee paper describes those initialization choices \cite{abu2025}.
+
+\section{What happens during a training step}
+
+The model processes a \textbf{batch} of training clips and computes a \textbf{loss}, a number that measures how poorly its predictions match the reference transcripts. Backpropagation computes \textbf{gradients}, which describe how the loss changes with each weight. The Adam optimizer uses those gradients and their recent history to update the weights. During dev validation, the model computes its validation metrics without taking optimizer steps.
+
+Our WeNet recipe combines two training objectives:
+\begin{equation*}
+  \mathcal{L} = 0.7\,\mathcal{L}_{\mathrm{AED}} + 0.3\,\mathcal{L}_{\mathrm{CTC}}.
+\end{equation*}
+\begin{itemize}
+  \item \textbf{Attention encoder--decoder (AED).} The decoder receives the correct preceding tokens during training and learns to assign high probability to the next correct token. At inference it works from the candidates it has generated so far.
+  \item \textbf{Connectionist temporal classification (CTC).} A transcript tells us which tokens occurred in order, while leaving their exact timing unspecified. CTC sums the probabilities of valid frame-to-token alignments, using a blank symbol for frames that need no emitted token. This gives the encoder a direct learning signal.
+\end{itemize}
+The weights above set the two losses' contribution to the training objective in this reconstruction. The repository uses the attention decoder for final transcription.
+
+\paragraph{Batch size, learning rate, and epochs.} The training batch size is two utterances. An \textbf{epoch} is one pass through the training data, and the recipe calls for 15 epochs. The learning rate controls the size of an optimizer update. The recipe uses a learning rate of $10^{-5}$ and a 12,000-step \textbf{warmup}, which starts with a smaller rate and increases it early in training. These settings follow the adaptation described in the paper \cite{abu2025}.
+
+\paragraph{Why the GPU matters.} Training needs GPU memory for weights, intermediate activations, and gradients. The recipe targets one 24~GB RTX~3090. BF16 reduces memory use for eligible computations and tensors. DeepSpeed uses CPU RAM for Adam's optimizer state and runs the optimizer there, trading GPU memory for CPU work and transfers. The GTX~1080~Ti can handle data preparation, while the training launcher requires a BF16-capable GPU. A smaller-model GPU experiment would have its own configuration and score.
+
+\section{From a smoke test to a result}
+
+\begin{enumerate}
+  \item \textbf{Smoke test.} \texttt{bash baseline.sh smoke} runs one short epoch on 16 train clips and validates on 8 dev clips. Success means the training stack can run and export a checkpoint on those clips. The full dataset can include batches that need more memory.
+  \item \textbf{Train.} \texttt{bash baseline.sh train} runs the full recipe and produces training logs, dev loss measurements, and model checkpoints. A checkpoint is a snapshot of the trained weights. The launcher saves model weights at completed epochs, with insufficient optimizer state for exact resumption.
+  \item \textbf{Evaluate.} \texttt{bash baseline.sh evaluate} averages the weights from epochs 13, 14, and 15 into one model, then transcribes the test split. Attention \textbf{beam search} keeps up to ten candidate token sequences while extending the transcription. The script checks that every expected test utterance has a prediction and then runs the case-insensitive word-level scorer.
+\end{enumerate}
+
+\section{How to read word error rate}
+
+WER counts the minimum word edits needed to turn the prediction into the reference. Sum the edits and reference words across the whole test set:
+\begin{equation*}
+  \mathrm{WER} = 100 \times \frac{S+D+I}{N}\%,
+\end{equation*}
+where $S$ is substitutions, $D$ is deletions, $I$ is insertions, and $N$ is the number of reference words.
+
+\begin{quote}
+\textbf{Reference} \texttt{please bring the blue book}\\
+\textbf{Prediction} \texttt{please bring the green book today}
+\end{quote}
+The model substituted \texttt{green} for \texttt{blue} and inserted \texttt{today}. There are two edits over five reference words, so WER is 40\%. A missing reference word would count as a deletion. Lower WER is better. At 10.82\% WER, the model made about 11 word edits per 100 reference words. One utterance can contain several errors.
+
+\section{Expected and measured results}
+
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+Model and run & Test WER \\
+\midrule
+Sagalee paper, Conformer with CTC from scratch & 18.74\% \\
+Sagalee paper, Conformer with hybrid loss from scratch & 15.32\% \\
+Sagalee paper, Whisper Large-v3 fine-tuned & 10.82\% \\
+Our reconstruction, Whisper Large-v3 fine-tuned & Pending \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The paper's three values are from Table~IV \cite{abu2025}. They provide context for what was achieved in that study. The models and recipes differ, so their comparison does not isolate the effect of pretraining. For our run, 10.82\% is the published reference. The paper and code leave details such as the original GPU setup, language prompt, and exact decoding and scoring settings unresolved. These differences and training variability can affect the measured WER.
+
+If our run scores 12.00\%, for example, report that it is \textbf{1.18 percentage points higher} than the paper's result. That difference alone cannot identify which setting caused it. First inspect the dev loss over epochs and confirm the split, manifest hashes, and scoring settings. With the recipe fixed, report the actual WER along with substitutions, deletions, and insertions. The repository writes these to \path{runs/sagalee-large-v3/test.wer}.
+
+\paragraph{Check your understanding.} Suppose training loss falls while dev loss rises. Which split would you use to decide whether a recipe change helps? Use dev, because it lets you make the decision while keeping the final test comparison separate.
+
+\begin{thebibliography}{9}
+\bibitem{abu2025}
+T. Abu, Y. Shi, T. F. Zheng, and D. Wang.
+\emph{Sagalee: an Open Source Automatic Speech Recognition Dataset for Oromo Language}.
+2025. \url{https://arxiv.org/abs/2502.00421}.
+
+\bibitem{radford2022}
+A. Radford et al.
+\emph{Robust Speech Recognition via Large-Scale Weak Supervision}.
+2022. \url{https://arxiv.org/abs/2212.04356}.
+\end{thebibliography}
+
+\end{document}

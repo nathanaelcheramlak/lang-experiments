@@ -1,0 +1,138 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage[hidelinks]{hyperref}
+
+\title{Fine-Tuning and GPU Memory\\\large A practical guide using Whisper Large-v3}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+Whisper Large-v3 has about 1.55 billion parameters. Holding those weights in FP32 takes about 6.2~GB. A simple full fine-tuning run with FP32 Adam needs about 24.8~GB for weights, gradients, and optimizer state alone. The difference comes from what a training step must remember and update. This guide uses the Sagalee experiment to explain those costs and the ways to reduce them.
+
+\section{What changes during fine-tuning?}
+
+A \textbf{parameter} is a learned number in the model, such as one entry in a weight matrix. A pretrained checkpoint gives those parameters useful starting values. Fine-tuning exposes the model to examples from a new task or domain so its predictions improve there. In Sagalee, each example is an Afaan Oromoo speech clip and its transcript.
+
+\begin{enumerate}
+  \item \textbf{Forward pass.} The encoder processes the audio and the decoder predicts text tokens. The loss measures how these predictions compare with the transcript. The model keeps some intermediate results, called \textbf{activations}, for the backward pass.
+  \item \textbf{Backward pass.} Backpropagation uses the chain rule to compute \textbf{gradients}. A gradient describes how a small change in a parameter affects the loss. These calculations may use the saved activations.
+  \item \textbf{Optimizer step.} The optimizer updates the trainable parameters using their gradients. Adam maintains two running statistics per trainable parameter, one for gradients and one for squared gradients. They help determine the size and direction of each update.
+\end{enumerate}
+
+For comparison, basic stochastic gradient descent (SGD) updates a weight $w$ by $w \leftarrow w-\eta g$, where $g$ is the gradient and $\eta$ is the learning rate. Plain SGD has no per-weight running statistics. Switching from Adam to SGD saves state but changes how the model learns. You would evaluate that change on the dev split before choosing it for a final run.
+
+\section{Build a memory budget before choosing a GPU}
+
+FP32 uses 32 bits, or four bytes, per number. If the model has $P=1.55\times 10^9$ parameters and all training tensors in the following table use FP32, the model-state budget is approximately:
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Tensor & Bytes per parameter & Large-v3 total \\
+\midrule
+Weights & 4 & 6.2 GB \\
+Gradients & 4 & 6.2 GB \\
+Adam's two running statistics & 8 & 12.4 GB \\
+\midrule
+Total & 16 & 24.8 GB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This is an accounting example for ordinary FP32 Adam, assuming these tensors are kept together on one GPU. Real engines may use different dtypes, partition these tensors, or keep them on the CPU. The calculation uses decimal GB ($10^9$ bytes). Some tools report GiB ($2^{30}$ bytes), so 24.8~GB is about 23.1~GiB. DeepSpeed documents the model-state components and its own memory estimates \cite{deepspeed}.
+
+Three more sources of GPU memory matter:
+
+\begin{itemize}
+  \item \textbf{Activations.} These depend on the batch size, input lengths, model, and implementation. For speech, two long audio clips can require more memory than two short ones. Text length can also affect the decoder.
+  \item \textbf{Temporary buffers.} Attention, optimizer updates, dtype conversions, and communication can allocate extra workspace. Peak memory matters because one oversized allocation can stop training.
+  \item \textbf{Runtime and allocator overhead.} CUDA and the framework use memory, and PyTorch may reserve unused blocks for reuse. Other processes can reduce the VRAM available to your job.
+\end{itemize}
+
+During \textbf{inference}, the model still needs weights and working memory, including decoder caches when used. It can skip training gradients, Adam state, and activations saved for backpropagation. This is why being able to transcribe with Large-v3 on an 11~GB card would say little about whether full training fits.
+
+\section{Choose which parameters will learn}
+
+\paragraph{Full fine-tuning.} All model weights can change. This is the Sagalee paper's method and the method used by this repo. The repo starts most weights from Whisper, randomly initializes the convolutional frontend, and initializes the CTC output layer from the decoder embeddings \cite{sagalee}.
+
+\paragraph{Partial fine-tuning.} Freeze some existing layers and train the rest or train a new output head. A frozen weight still participates in the forward pass. It needs no optimizer state or parameter gradient. If training reaches layers before a frozen block, gradients may still pass through that block. If an entire frozen encoder feeds a trainable head and has no trainable layers upstream, its forward pass can omit the backward graph.
+
+\paragraph{Low-rank adaptation (LoRA).} Freeze the original weight matrix $W$ of a selected layer and train two smaller matrices whose product represents its update \cite{lora}. For $W$ with $m$ rows and $n$ columns, the effective weight is
+\begin{equation*}
+  W_{\mathrm{eff}} = W + sBA,
+  \qquad B\in\mathbb{R}^{m\times r},\quad A\in\mathbb{R}^{r\times n}.
+\end{equation*}
+Here $r$ is the chosen rank and $s$ is a scaling factor. The new trainable parameter count is $r(m+n)$. For a $1024\times1024$ layer and rank 8, that is 16,384 trainable numbers in place of 1,048,576. The original million weights are still stored. The main savings come from fewer parameter gradients and optimizer statistics. Real savings depend on how many layers receive adapters and how much activation memory remains.
+
+\paragraph{Quantization and QLoRA.} Quantization stores numbers in fewer bits, often along with scales that help reconstruct approximate values. QLoRA stores the frozen base weights in 4-bit form and trains LoRA adapters. Parts of the computation still use higher precision \cite{qlora}. This reduces base-weight storage as well as trainable state, but activations and temporary buffers still count. The method requires compatible kernels, GPU hardware, and model code. A paper result for a different model or GPU does not establish that this WeNet recipe will run on a 1080~Ti.
+
+\section{Choose where and how to store the tensors}
+
+\paragraph{Mixed precision.} Use lower precision for operations and tensors that can tolerate it and higher precision where numerical accuracy matters. FP16 and BF16 both take two bytes per number. BF16 has a wider exponent range, which reduces underflow and overflow risk. FP16 training often uses \textbf{loss scaling} to keep small gradients representable \cite{amp}. An engine may still keep FP32 Adam state and a master copy of the weights for updates. Check the dtype of each component before budgeting. There is no general rule that mixed precision halves peak training memory.
+
+\paragraph{Microbatch size and accumulation.} Process fewer examples at once to reduce activation memory. To keep the number of examples per optimizer update roughly fixed, accumulate gradients from several microbatches before stepping. For equally sized batches in ordinary data-parallel training, the effective batch size is
+\begin{equation*}
+  \text{examples per microbatch}\ \times\ \text{accumulation steps}\ \times\ \text{GPU count}.
+\end{equation*}
+On one GPU, a microbatch of one with two accumulation steps gives two examples per update. Accumulation keeps gradient buffers and may reduce throughput. Proper loss normalization matters, especially when speech clips have different lengths. If you change how often the optimizer steps, check the learning-rate schedule too.
+
+\paragraph{Activation checkpointing.} Save selected layer outputs in the forward pass and recompute some intermediate activations during backpropagation. This trades additional computation for lower activation memory. It is separate from saving a model checkpoint to disk at the end of an epoch.
+
+\paragraph{CPU offload.} Keep some training state in system RAM. In this repo, DeepSpeed runs Adam on the CPU and stores optimizer state there. This frees GPU space while increasing CPU memory use and data movement between CPU and GPU. The training recipe still updates all model weights.
+
+\paragraph{Sharding across GPUs.} Standard data parallelism gives each GPU a full model replica and divides the examples among GPUs. ZeRO distributes training state so replicas need less redundant memory \cite{zero}.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Stage & State partitioned across GPUs \\
+\midrule
+ZeRO-1 & Optimizer state \\
+ZeRO-2 & Optimizer state and gradients \\
+ZeRO-3 & Optimizer state, gradients, and model parameters \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Sharding adds communication. ZeRO-3, for example, gathers weights for computation as needed. Two 11~GB GPUs still have separate memory, and each device needs enough room for its active weights, activations, and buffers. In our one-GPU run there is no second GPU to shard across. The useful feature here is ZeRO-2 with CPU optimizer offload.
+
+\section{Apply the ideas to the Sagalee run}
+
+The tracked recipe combines \textbf{full fine-tuning}, \textbf{BF16}, and \textbf{ZeRO-2 with CPU Adam offload} on one RTX~3090. WeNet's data loader supplies batches of two utterances. DeepSpeed's JSON field for microbatch size is set to one for compatibility with that loader. The actual speech batch size comes from WeNet. The launcher uses one GPU process, and gradient accumulation is one step.
+
+GPU capacity answers whether a recipe might fit. \textbf{Peak memory and step time} answer whether it is practical. The 3090 smoke test checks training and checkpoint export on a small subset. To understand memory usage during a longer run, observe peak memory through a complete forward, backward, and optimizer step, including batches with longer audio. Adam can allocate state on the first update, and saving a checkpoint can also cause a separate peak.
+
+\begin{itemize}
+  \item \texttt{nvidia-smi} shows a snapshot of GPU memory use and can reveal other processes sharing the device.
+  \item In code, PyTorch's \texttt{torch.cuda.max\_memory\_allocated()} reports the peak memory occupied by CUDA tensors tracked by its allocator. \texttt{torch.cuda.max\_memory\_reserved()} includes memory held by the caching allocator for reuse. CUDA allocations outside PyTorch's allocator can appear in \texttt{nvidia-smi} without appearing in these counters \cite{cuda}.
+  \item With CPU offload, also check the container's RAM limit and peak usage. A GPU memory measurement covers only one side of the budget.
+\end{itemize}
+
+When an optimization changes the model, which weights learn, or the effective batch size, compare dev performance as well as memory and speed. For example, an adapter experiment can be useful on its own, while the paper comparison still calls for our full fine-tuning recipe. The 1080~Ti lacks the native BF16 support this recipe expects. A smaller model or a different adaptation method would need its own smoke test.
+
+\section{Try the calculations}
+
+\begin{enumerate}
+  \item A 500-million-parameter model trains with ordinary FP32 Adam. How much memory do weights, gradients, and both optimizer statistics use? \emph{Answer: $500\times10^6\times16=8$~GB before activations and buffers.}
+  \item You halve the microbatch from four clips to two and double accumulation from one to two. What stays fixed on one GPU? \emph{Answer: four clips per optimizer update. Fewer clips pass through the network at once, so the activation peak can fall.}
+  \item A LoRA run trains 1\% of the number of parameters in a full fine-tune. Does GPU memory fall to 1\% of the original? \emph{Answer: the trainable gradient and optimizer costs shrink, while the frozen base weights and activations still need memory.}
+\end{enumerate}
+
+\begin{thebibliography}{9}
+\bibitem{sagalee} T. Abu et al. \emph{Sagalee: an Open Source Automatic Speech Recognition Dataset for Oromo Language}. \url{https://arxiv.org/abs/2502.00421}.
+\bibitem{deepspeed} DeepSpeed. \emph{Memory Requirements}. \url{https://deepspeed.readthedocs.io/en/stable/memory.html}.
+\bibitem{lora} E. J. Hu et al. \emph{LoRA: Low-Rank Adaptation of Large Language Models}. \url{https://arxiv.org/abs/2106.09685}.
+\bibitem{qlora} T. Dettmers et al. \emph{QLoRA: Efficient Finetuning of Quantized LLMs}. \url{https://arxiv.org/abs/2305.14314}.
+\bibitem{amp} PyTorch. \emph{Automatic Mixed Precision}. \url{https://docs.pytorch.org/docs/stable/amp.html}.
+\bibitem{zero} DeepSpeed. \emph{ZeRO}. \url{https://deepspeed.readthedocs.io/en/stable/zero3.html}.
+\bibitem{cuda} PyTorch. \emph{CUDA memory management}. \url{https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-memory-management}.
+\end{thebibliography}
+
+\end{document}
