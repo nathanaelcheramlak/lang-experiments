@@ -328,6 +328,18 @@ python scripts/diagnose_pilot.py --split train
 
 The output goes under `diagnostic-train-*`. The training-sample score is for troubleshooting and does not measure generalization.
 
+### Compare the pretrained and replaced audio frontends
+
+The next pilot keeps Whisper's pretrained convolutional frontend and its original `conv1d2` subsampling. It reuses the previous pilot's exact 2,000 training clips and 128 validation clips, two epochs, 200-step warmup, CTC initialization, and two-GPU optimizer. Score the full dev split with the same attention decoder settings. This tests the combined choice of frontend architecture and pretrained initialization. The original pilot changed both when it switched to the randomly initialized `conv2d` frontend.
+
+From the repo, with `.venv310` active and the environment settings from Steps 6–7 in place, use:
+
+```bash
+bash baseline.sh frontend-pilot && bash baseline.sh frontend-pilot-evaluate
+```
+
+Training, checkpoint export, and full-dev decoding can take several hours. The pretrained frontend passes roughly twice as many time frames to the encoder. Its GPU memory peak and throughput still need to be measured. Check `df -h .` before starting and allow roughly 50 GiB for the new run's retained and temporary checkpoints. Results go to `runs/sagalee-large-v3-frontend-pilot/dev.wer`. Both pilots use dev only for scoring and leave the official test split untouched.
+
 ### Run the baseline
 
 Run the full 15-epoch baseline once you have a long enough GPU allocation. The launcher saves model weights after each completed epoch. An interrupted run cannot resume with the same optimizer state.
