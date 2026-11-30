@@ -4,7 +4,7 @@ Run these commands in a JupyterLab terminal on the server. Open **File → New �
 
 ## Where to pick up
 
-The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. **Continue at Step 8.**
+The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark passed at **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. See Step 8 for the measured configuration and what it can tell us about runtime.
 
 Steps 1–5 can run on the current GTX 1080 Ti allocation. Steps 6–8 use **one RTX 3090**. The training recipe requires BF16 and the launcher uses one GPU.
 
@@ -265,6 +265,8 @@ python scripts/benchmark_training.py --gpus 2
 ```
 
 The benchmark reuses the converted weights and samples 512 clips from the training manifest with a fixed seed. It runs full-model BF16 training with ZeRO-2 and GPU-side Adam, one clip per GPU per update. It skips model checkpoint exports. Look for `BENCHMARK` lines with the training clip count, clips per second, and peak VRAM per GPU. Logs and settings are saved under `runs/speed-2gpu-*`. A one-GPU comparison on the same sample is available with `--gpus 1`, which uses the original CPU optimizer offload. The full training command below still uses one GPU.
+
+The successful two-GPU run processed all 512 sampled clips in 950.84 seconds, with 18.67 and 18.68 GiB peak allocated on the two cards and 21.83 GiB peak reserved on each. The standard Adam variant ran out of memory at its first update. Using the PyTorch fused Adam backend through DeepSpeed's optimizer configuration allowed DeepSpeed to place the weights on CUDA before constructing the optimizer and avoided the temporary allocation that failed. At the measured rate, one full training epoch would take about 26 hours before validation and checkpoint export. The benchmark established throughput for the sample and did not measure dev WER or a full-epoch memory peak.
 
 ### Run the baseline
 
