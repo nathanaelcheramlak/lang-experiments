@@ -4,7 +4,7 @@ Run these commands in a JupyterLab terminal on the server. Open **File → New �
 
 ## Where to pick up
 
-The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark passed at **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. Start with the shorter pilot in Step 8 for an earlier dev result.
+The pinned upstream checkout, `.venv310` environment, Whisper checkpoint, and Sagalee manifests are ready. Preparation reported **50,008 train**, **2,387 dev**, and **1,178 test** utterances. The smoke test passed on one RTX 3090 with eight training batches, dev validation, and a verified 6.3 GiB `epoch_0.pt` export. The two-GPU benchmark measured **0.54 clips/sec**, which projects to roughly **16 days of training** for the full baseline. The short pilot completed and scored **201.12% dev WER**. See Step 8 for the score and its interpretation.
 
 Steps 1–5 can run on the current GTX 1080 Ti allocation. Steps 6–8 use **one RTX 3090**. The training recipe requires BF16 and the launcher uses one GPU.
 
@@ -278,6 +278,8 @@ bash baseline.sh pilot && bash baseline.sh pilot-evaluate
 ```
 
 Budget roughly two hours for the training batches at the measured rate, plus validation, checkpoint export, and final decoding. Outputs are under `runs/sagalee-large-v3-pilot/`, and the score is in `dev.wer`. Report this as a pilot dev result. The paper's 10.82% result used the full training split and was scored on test. To give a repeat pilot its own directory, set the same `RUN_ID` for both commands.
+
+The completed pilot scored **201.12% WER** on dev, with 26,090 substitutions, 1,739 deletions, and 28,222 insertions over 27,869 reference words. The pasted decoder log showed repeated `GARAA` on many clips. Inserted repetitions can push WER above 100%. The log establishes the repeated-output pattern, while its training or decoding cause remains unverified. The official test split was held back.
 
 ### Run the baseline
 
