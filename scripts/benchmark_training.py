@@ -110,10 +110,9 @@ def launch():
     deepspeed = json.loads((ROOT / "configs" / "deepspeed-3090.json").read_text())
     if args.gpus == 2:
         del deepspeed["zero_optimization"]["offload_optimizer"]
-        del deepspeed["optimizer"]
-        # WeNet constructs Adam on CPU parameters before ZeRO moves its shards.
-        # Standard Adam supports that initialization; avoid foreach temporaries.
-        config["optim_conf"]["foreach"] = False
+        # DeepSpeed places the model on CUDA before constructing this optimizer.
+        # Fused Adam avoids the large per-shard temporary in ordinary Adam.
+        deepspeed["optimizer"]["params"].update(torch_adam=True, fused=True)
 
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
